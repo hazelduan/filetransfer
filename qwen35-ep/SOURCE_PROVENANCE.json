@@ -1,0 +1,54 @@
+{
+  "stage": "baseline",
+  "new_npu_training_performed": false,
+  "sources": {
+    "source/single-node/train_bench.py": {
+      "archived_revision": "baseline-ep8",
+      "archived_sha256": "d42f8900ee6710fd3834d91693b49701ee4d38ea099be4ba16e7fbc4a2863852",
+      "delivery_sha256": "415623feb21a76d1917396bab60ad36eb07807bffd88a7dd14d596d51e087d65",
+      "ep_core_ast_sha256": {
+        "MockTextDataset": "9f7f46a9524f2fabe2ebc2f36448b60ea0c1558f5a5bdda524268b2f3026469c",
+        "AllToAll": "bb91f093454f6abf01602a41e0fac5e310e44e3b8ad23f826f2d59d59f47e317",
+        "_ovf_add": "7c673aecd62f59a986b668c9176e8253a64dc413c485286093889389eca89523",
+        "_ovf_read_reset": "5a1d52d57cce38ad9244584778f0d788364d008576bb72c60091132b254b9238",
+        "_comm_stream": "4598b3910cb526e72179f6ad1a15e05266aca7f5b45f99ae501a7da163e4ea3b",
+        "_OrderLink": "431d7515155eda6c393c1a7904a95da5646d9b81af79d729dd775529770be7d0",
+        "ChunkedA2A": "875419e62ab0567341b4238782cdbd664588d61ded85b9d0bc3b1af657888263",
+        "EPMoeBlock": "ac285440752e8888b7aef0341cc9a242a6c86b3dbf8a411ae003f5c3da997f79",
+        "load_balance_aux_loss": "85486d05a9dccf044286d6619baba5ae43058987ffcf3cf3341fb9ac716366e5",
+        "run_ep": "93ce287f9cb795bc9a850f4599bb1ef2dfc2c94a7c74e28dffb072297020f68b"
+      },
+      "cleanup": [
+        "mock VL dataset and collator",
+        "non-EP DeepSpeed path and arguments",
+        "FP32 master optimizer (all four cases use BF16)",
+        "tiny model and Liger paths",
+        "unselected model/backend CLI options"
+      ]
+    },
+    "source/two-node/train_bench.py": {
+      "archived_revision": "baseline-ep16",
+      "archived_sha256": "aa35094559658432d5384918a498e268ec1bfc231bf5b11f09c49eebebf9bd8f",
+      "delivery_sha256": "2b33630d3889e823d962bca516a0711c09c6ae1f95b3e95bc50c4cda5e4c1225",
+      "ep_core_ast_sha256": {
+        "MockTextDataset": "9f7f46a9524f2fabe2ebc2f36448b60ea0c1558f5a5bdda524268b2f3026469c",
+        "AllToAll": "bb91f093454f6abf01602a41e0fac5e310e44e3b8ad23f826f2d59d59f47e317",
+        "_ovf_add": "7c673aecd62f59a986b668c9176e8253a64dc413c485286093889389eca89523",
+        "_ovf_read_reset": "5a1d52d57cce38ad9244584778f0d788364d008576bb72c60091132b254b9238",
+        "_comm_stream": "4598b3910cb526e72179f6ad1a15e05266aca7f5b45f99ae501a7da163e4ea3b",
+        "_OrderLink": "431d7515155eda6c393c1a7904a95da5646d9b81af79d729dd775529770be7d0",
+        "ChunkedA2A": "875419e62ab0567341b4238782cdbd664588d61ded85b9d0bc3b1af657888263",
+        "EPMoeBlock": "ac285440752e8888b7aef0341cc9a242a6c86b3dbf8a411ae003f5c3da997f79",
+        "load_balance_aux_loss": "85486d05a9dccf044286d6619baba5ae43058987ffcf3cf3341fb9ac716366e5",
+        "run_ep": "b56a7b138dc5c1db63470f1fb27173a471e0d4ccec96c88651f4e1f689a3f796"
+      },
+      "cleanup": [
+        "mock VL dataset and collator",
+        "non-EP DeepSpeed path and arguments",
+        "FP32 master optimizer (all four cases use BF16)",
+        "tiny model and Liger paths",
+        "unselected model/backend CLI options"
+      ]
+    }
+  }
+}

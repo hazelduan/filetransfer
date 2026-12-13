@@ -1,23 +1,16 @@
-# Qwen3.5 客户 EP：从原始代码到 NPU 性能优化
+# Qwen3.5 客户 EP：NPU 原版四场景
 
-按下面三个阶段阅读代码和 PR，可看到客户原始实现如何适配 Ascend，再如何提高四个场景的 MFU。
+本分支把客户 CUDA/NCCL 代码适配到 Ascend，并保留历史原版四场景的 EP 分发、容量、计算、优化器和训练语义。[运行代码与四条启动命令](qwen35-ep/) · [逐项适配说明](docs/NPU适配说明.md) · [最原始 GPU 代码](https://github.com/hazelduan/filetransfer/tree/main/qwen35-ep)
 
-| 阶段 | 阅读入口 | 作用 |
-|---|---|---|
-| 1. 客户原始 GPU 代码 | [qwen35-ep/](qwen35-ep/) | 本分支保留原始 8 个源码/配置文件 |
-| 2. NPU 原版四场景跑通 | [适配分支](https://github.com/hazelduan/filetransfer/tree/codex/qwen35-ep-npu-baseline) | 第一个 PR 对比本分支，展示 CUDA/NCCL 到 NPU/HCCL 的适配 |
-| 3. NPU 四场景优化 | [优化分支](https://github.com/hazelduan/filetransfer/tree/codex/qwen35-ep-optimized) | 第二个 PR 以适配分支为基线，展示计算、通信与重算优化 |
+| 场景 | SEQ | GAS | 历史步数 | 秒/步 | MFU |
+|---|---:|---:|---:|---:|---:|
+| 单机 8 卡，带 padding | 2464 | 8 | 300 | 15.077 | **5.49%** |
+| 单机 8 卡，非 padding | 10144 | 8 | 300 | 19.225 | **19.58%** |
+| 双机 16 卡，带 padding | 2464 | 4 | 300 | 5.923 | **6.99%** |
+| 双机 16 卡，非 padding | 10144 | 4 | 238 / 目标 300 | 9.915 | **18.98%** |
 
-## 客户原始版本
+表中为归档实测结果。这次提交做代码整理和本地校验，没有重新进行 NPU 性能测量。双机非 padding 的 238 步是历史结束位置，启动脚本默认保持这一窗口。
 
-原始压缩包为 `mock-Qwen3.5-35B-A3B.zip`。这里按文件夹展开；源码内容与客户原始文件逐字一致，文件校验值见 [来源清单](docs/customer-original.json)。仅排除编译缓存 `__pycache__` 和空目录。未新增 ZIP。
+训练入口保留单机与双机两个历史版本，各有不同的日志取值和计时位置；可执行 EP 核心已与归档源码按 AST 核对。去掉非本次场景的 DeepSpeed/VL 训练入口、FP32 master 优化器、tiny/Liger 路径、旧监控脚本和依赖源码副本。运行环境由公开镜像提供，Git 仓库只保留四场景代码、指标和说明。
 
-从 [train_bench.py](qwen35-ep/train_bench.py) 阅读专家分片、BMM、chunk padding、all-to-all 与训练循环；从 [run_ep8.sh](qwen35-ep/run_ep8.sh)、[run_ep16.sh](qwen35-ep/run_ep16.sh) 阅读启动配置。
-
-该阶段直接调用 `torch.cuda`、NCCL、CUDA Stream/Event，默认使用 `flash_attention_2`，不能直接作为 NPU 运行版本。四组“原版 MFU”对应后续 NPU 适配阶段。
-
-## 演示顺序
-
-先介绍原始 `EPMoeBlock` 的两条计算路径，然后查看第一个 PR 的 NPU 适配；最后查看第二个 PR 的优化模块、四场景配置与性能对照。两个 PR 按顺序衔接，优化 PR 的 Files changed 仅展示相对适配版的增量。
-
-历史交付的优化 ZIP 和 PDF 仍保留在仓库根目录；本次演示以三个阶段的展开代码及 PR 为入口。
+下一阶段的[优化分支](https://github.com/hazelduan/filetransfer/tree/codex/qwen35-ep-optimized)以本分支为 PR 基线，直接展示计算、通信和重算的差异。

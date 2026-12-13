@@ -4,14 +4,21 @@ import math
 import os
 import time
 import torch
+import torch_npu
+import torch.utils.checkpoint
+from pathlib import Path
+
+DEVICE_TYPE = "npu"
+accelerator = torch.get_device_module(DEVICE_TYPE)
+# Use the same native Transformers Ascend compatibility layer validated in the
+# preceding backend comparison; the customer's EP dispatch/compute is retained.
+from swift.model.npu_patch import apply_all_patches
+apply_all_patches()
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader, DistributedSampler
-from deepspeed.accelerator import get_accelerator
-import deepspeed
-from transformers import (AutoConfig, AutoModelForCausalLM, Qwen3VLForConditionalGeneration,
-                          Qwen3VLMoeForConditionalGeneration)
+from transformers import AutoConfig
 
 # ===================== Dataset =====================
 class MockTextDataset(Dataset):
@@ -28,60 +35,6 @@ class MockTextDataset(Dataset):
             "labels": torch.randint(0, self.vocab_size, (self.seq_len,))
         }
 
-class MockVLDataset(Dataset):
-    """Mock VL dataset emitting tensors in the format Qwen3-VL expects:
-    - pixel_values: (t*h*w, C*temporal_patch_size*patch_size*patch_size) flattened patches
-    - image_grid_thw: (num_images, 3) = [[t, h, w]] in patch units
-    - input_ids: contains (h/merge)*(w/merge) image placeholder tokens
-    """
-    def __init__(self, num_samples=2000, seq_len=4096, img_size=384,
-                 patch_size=16, temporal_patch_size=2, merge_size=2,
-                 image_token_id=151655, vocab_size=151936):
-        assert img_size % patch_size == 0, \
-            f"img_size {img_size} must be divisible by patch_size {patch_size}"
-        assert (img_size // patch_size) % merge_size == 0, \
-            f"patch grid must be divisible by merge_size {merge_size}"
-        self.num_samples = num_samples
-        self.seq_len = seq_len
-        self.img_size = img_size
-        self.patch_size = patch_size
-        self.temporal_patch_size = temporal_patch_size
-        self.merge_size = merge_size
-        self.image_token_id = image_token_id
-        self.vocab_size = vocab_size
-
-        self.grid_h = img_size // patch_size   # patches along H
-        self.grid_w = img_size // patch_size   # patches along W
-        self.num_patches = self.grid_h * self.grid_w  # t=1 for a static image
-        self.patch_dim = 3 * temporal_patch_size * patch_size * patch_size
-        self.num_image_tokens = (self.grid_h // merge_size) * (self.grid_w // merge_size)
-        # random text tokens must stay below the vision special tokens (image_token_id etc.)
-        self.text_token_high = min(image_token_id, vocab_size)
-        assert self.num_image_tokens < seq_len
-
-    def __len__(self):
-        return self.num_samples
-    def __getitem__(self, idx):
-        input_ids = torch.randint(0, self.text_token_high, (self.seq_len,))
-        input_ids[: self.num_image_tokens] = self.image_token_id
-        return {
-            "input_ids": input_ids,
-            "attention_mask": torch.ones(self.seq_len, dtype=torch.bool),
-            "labels": input_ids.clone(),
-            "pixel_values": torch.randn((self.num_patches, self.patch_dim), dtype=torch.bfloat16),
-            "image_grid_thw": torch.tensor([[1, self.grid_h, self.grid_w]], dtype=torch.long),
-        }
-
-def vl_collate_fn(batch):
-    """Qwen-VL convention: pixel_values / image_grid_thw are concatenated across
-    the batch (flat, no batch dim), while text tensors are stacked."""
-    return {
-        "input_ids": torch.stack([b["input_ids"] for b in batch]),
-        "attention_mask": torch.stack([b["attention_mask"] for b in batch]),
-        "labels": torch.stack([b["labels"] for b in batch]),
-        "pixel_values": torch.cat([b["pixel_values"] for b in batch], dim=0),
-        "image_grid_thw": torch.cat([b["image_grid_thw"] for b in batch], dim=0),
-    }
 
 # ===================== Expert Parallelism (EP) =====================
 # --ep 模式: world_size 张卡组成一个 EP 组 (ep_size = world_size). 每卡持有
@@ -118,7 +71,7 @@ _OVF = None  # GPU 侧容量丢弃计数器 (每个 log 周期读一次, 避免�
 def _ovf_add(n):
     global _OVF
     if _OVF is None:
-        _OVF = torch.zeros(1, dtype=torch.int64, device="cuda")
+        _OVF = torch.zeros(1, dtype=torch.int64, device=DEVICE_TYPE)
     _OVF += n
 
 def _ovf_read_reset():
@@ -143,10 +96,10 @@ def _ovf_read_reset():
 _COMM_STREAMS = {}
 
 def _comm_stream():
-    dev = torch.cuda.current_device()
+    dev = accelerator.current_device()
     s = _COMM_STREAMS.get(dev)
     if s is None:
-        s = torch.cuda.Stream(device=dev)
+        s = accelerator.Stream(device=dev)
         _COMM_STREAMS[dev] = s
     return s
 
@@ -177,16 +130,16 @@ class ChunkedA2A(torch.autograd.Function):
         nchunks = x.shape[0] // (world * clen)
         s = _comm_stream()
         out = torch.empty_like(x)
-        ev0 = torch.cuda.Event()
+        ev0 = accelerator.Event()
         ev0.record()                     # 默认流: 输入数据就绪
         s.wait_event(ev0)
-        with torch.cuda.stream(s):
+        with accelerator.stream(s):
             for c in range(nchunks):
                 sl = slice(c * world * clen, (c + 1) * world * clen)
                 dist.all_to_all_single(out[sl], x[sl], [clen] * world,
                                        [clen] * world, group=group)
                 if evbox is not None:
-                    ev = torch.cuda.Event()
+                    ev = accelerator.Event()
                     ev.record(s)
                     evbox.append(ev)
             x.record_stream(s)
@@ -202,19 +155,19 @@ class ChunkedA2A(torch.autograd.Function):
         w, clen = ctx.world, ctx.clen
         s = _comm_stream()
         gi = torch.empty_like(g)
-        ev0 = torch.cuda.Event()
+        ev0 = accelerator.Event()
         ev0.record()
         s.wait_event(ev0)
-        with torch.cuda.stream(s):
+        with accelerator.stream(s):
             for c in range(ctx.nchunks):
                 sl = slice(c * w * clen, (c + 1) * w * clen)
                 dist.all_to_all_single(gi[sl], g[sl], [clen] * w,
                                        [clen] * w, group=ctx.group)
             g.record_stream(s)
             gi.record_stream(s)
-            ev1 = torch.cuda.Event()
+            ev1 = accelerator.Event()
             ev1.record(s)
-        torch.cuda.current_stream().wait_event(ev1)
+        accelerator.current_stream().wait_event(ev1)
         A2A_BYTES += gi.numel() * gi.element_size()
         return gi, None, None, None, None
 
@@ -410,7 +363,7 @@ class EPMoeBlock(nn.Module):
         sh = torch.sigmoid(self.shared_expert_gate(t)) * sh
 
         # ---- e ids 先落地 (量小), 打包一次 host sync 取回全部 chunk 计数 ----
-        torch.cuda.current_stream().wait_event(e_evs[-1])
+        accelerator.current_stream().wait_event(e_evs[-1])
         lcs, cnt_pack = [], []
         for c in range(self.nchunks):
             e_c = e_in[c * (world * clen):(c + 1) * (world * clen)]
@@ -421,7 +374,7 @@ class EPMoeBlock(nn.Module):
         # ---- 流水线: 分桶 c (默认流) 与 combine c-1 / dispatch c+1 (comm 流) 交叠 ----
         y_outs, y_evs, y_prev = [], [], None
         for c in range(self.nchunks):
-            torch.cuda.current_stream().wait_event(x_evs[c])   # chunk c 一到即开工
+            accelerator.current_stream().wait_event(x_evs[c])   # chunk c 一到即开工
             sl = slice(c * (world * clen), (c + 1) * (world * clen))
             n_real = int(cnt_cpu[c, :el].sum())
             y_back = t.new_zeros((world * clen, H))
@@ -443,7 +396,7 @@ class EPMoeBlock(nn.Module):
         # ---- 回源: chunk 落地即聚合, 权重在前面已经备好 ----
         out = torch.zeros_like(t)
         for c in range(self.nchunks):
-            torch.cuda.current_stream().wait_event(y_evs[c][-1])
+            accelerator.current_stream().wait_event(y_evs[c][-1])
             m = chunk_of == c
             out.index_add_(0, pos_sorted[m],
                            y_outs[c][src_slot[m]] * w_sorted[m].unsqueeze(-1))
@@ -467,35 +420,6 @@ def load_balance_aux_loss(blocks):
     return total / len(blocks)
 
 
-class FP32MasterAdamW:
-    """fp32 master 权重 + fp32 m/v (显存最大, 是把 HBM 压上去的主力);
-    bf16 参数每次 step 后从 master 重新拷贝。"""
-    def __init__(self, params, lr=1e-6, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1):
-        self.params = [p for p in params if p.requires_grad]
-        self.master = [p.detach().float().clone() for p in self.params]
-        self.m = [torch.zeros_like(x) for x in self.master]
-        self.v = [torch.zeros_like(x) for x in self.master]
-        self.lr, self.betas, self.eps, self.wd = lr, betas, eps, weight_decay
-        self.t = 0
-    @torch.no_grad()
-    def step(self):
-        self.t += 1
-        b1, b2 = self.betas
-        bc1, bc2 = 1.0 - b1 ** self.t, 1.0 - b2 ** self.t
-        for p, ma, m, v in zip(self.params, self.master, self.m, self.v):
-            if p.grad is None:
-                continue
-            g = p.grad.float()
-            m.mul_(b1).add_(g, alpha=1.0 - b1)
-            v.mul_(b2).addcmul_(g, g, value=1.0 - b2)
-            denom = v.sqrt().div_(math.sqrt(bc2)).add_(self.eps)
-            ma.mul_(1.0 - self.lr * self.wd).addcdiv_(m, denom, value=self.lr / bc1)
-            p.copy_(ma)
-    def zero_grad(self):
-        for p in self.params:
-            p.grad = None
-
-
 def run_ep(model, hf_config, args, device, local_rank, world):
     """EP=world_size 训练回路 (不使用 deepspeed)。"""
     rank = int(os.getenv("RANK", "0"))
@@ -509,6 +433,19 @@ def run_ep(model, hf_config, args, device, local_rank, world):
     if hasattr(model, "model") and hasattr(model.model, "visual"):
         model.model.visual.requires_grad_(False)
     text = model.model.language_model if hasattr(model.model, "language_model") else model.model
+
+    # Use the Ascend C implementation of the model's GDN recurrence.
+    if os.environ.get("BENCH_NATIVE_GDN") == "1":
+        from functools import partial
+        from fsdp_turbo.ops.gdn import chunk_gdn
+        bound = 0
+        for layer in text.layers:
+            if hasattr(layer, "linear_attn"):
+                layer.linear_attn.chunk_gated_delta_rule = partial(chunk_gdn, implementation="ascendc")
+                bound += 1
+        assert bound > 0
+        if rank0:
+            print(f"[ascend] native GDN recurrence bound on {bound} layers", flush=True)
 
     # ---- MoE block 全部替换为 EP 版本 ----
     ep_blocks = []
@@ -546,11 +483,8 @@ def run_ep(model, hf_config, args, device, local_rank, world):
     if aux_coef is None:
         aux_coef = getattr(text_cfg, "router_aux_loss_coef", None) or 0.001
     lr = args.lr if args.lr is not None else 1e-6
-    if args.ep_opt == "master":
-        opt = FP32MasterAdamW(trainable, lr=lr, betas=(0.9, 0.95), weight_decay=0.1)
-    else:
-        opt = torch.optim.AdamW(trainable, lr=lr, betas=(0.9, 0.95),
-                                weight_decay=0.1, fused=True)
+    opt = torch.optim.AdamW(trainable, lr=lr, betas=(0.9, 0.95),
+                            weight_decay=0.1, fused=True)
     if rank0:
         print(f"[opt] {args.ep_opt} lr={lr} aux_coef={aux_coef} clip={args.clip}")
 
@@ -573,7 +507,10 @@ def run_ep(model, hf_config, args, device, local_rank, world):
     global_tokens_per_step = toks_per_micro * world * gas
     ce_chunk = 2048
     step_times, completed, micro = [], 0, 0
-    torch.cuda.synchronize()
+    receipt_dir = Path(os.environ.get("BENCH_RECEIPT_DIR", "logs/receipts"))
+    receipt_dir.mkdir(parents=True, exist_ok=True)
+    step_receipt = receipt_dir / f"steps.rank{rank}.jsonl"
+    accelerator.synchronize()
     t_start, t_log, bytes_log, win_steps = time.time(), None, 0, 0
     t_prev = t_start
 
@@ -617,10 +554,19 @@ def run_ep(model, hf_config, args, device, local_rank, world):
         win_steps += 1
 
         # ---- 日志: 每个 optimizer step 打耗时行; 首个与每 5 个 step 打详细行 ----
-        torch.cuda.synchronize()
+        accelerator.synchronize()
         now = time.time()
         if rank0:
             print(f"[it {completed:03d}] {now - t_prev:.3f}s", flush=True)
+        ce_value = ce.detach().item()
+        aux_value = aux.detach().item()
+        if not math.isfinite(ce_value):
+            raise FloatingPointError("Customer benchmark CE is nonfinite")
+        with step_receipt.open("a") as receipt:
+            receipt.write(json.dumps(dict(step=completed, epoch=now, seconds=now-t_prev,
+                gas=gas, sequence=args.seq_len, world=world, ce=ce_value,
+                aux=aux_value, a2a_tx_bytes=A2A_BYTES,
+                peak_bytes=accelerator.max_memory_allocated(device))) + "\n")
         t_prev = now
         if completed == 1 or completed % 5 == 0:
             elapsed = now - (t_log if t_log is not None else t_start)
@@ -633,327 +579,91 @@ def run_ep(model, hf_config, args, device, local_rank, world):
             if completed > 2:   # 跳过编译/分配预热
                 step_times.append(dt)
             if rank0:
-                mem = torch.cuda.memory_allocated(device) / 2**30
-                peak = torch.cuda.max_memory_allocated(device) / 2**30
+                mem = accelerator.memory_allocated(device) / 2**30
+                peak = accelerator.max_memory_allocated(device) / 2**30
                 print(f"[Step {completed:03d}] s/it={dt:.3f} "
-                      f"tok/s/gpu={toks_per_micro / dt:,.0f} ce={ce.item():.3f} "
-                      f"aux={aux.item():.3f} drop={drop_pct:.2f}% "
+                      f"tok/s/npu={toks_per_micro / dt:,.0f} ce={ce_value:.3f} "
+                      f"aux={aux_value:.3f} drop={drop_pct:.2f}% "
                       f"mem={mem:.1f}GiB peak={peak:.1f}GiB a2a~{wire_gbs:.0f}GB/s",
                       flush=True)
         if completed >= args.max_steps:
             break
 
-    torch.cuda.synchronize()
+    accelerator.synchronize()
     if rank0:
-        peak = torch.cuda.max_memory_allocated(device) / 2**30
+        peak = accelerator.max_memory_allocated(device) / 2**30
         print("\n===== EP BENCHMARK FINAL RESULT =====")
         print(f"World size (EP={world})    : experts/layer/rank={num_experts // world}")
         if step_times:
             avg = sum(step_times) / len(step_times)
             print(f"Average step time        : {avg:.3f} s  (跳过前3步预热)")
             print(f"Global tokens/sec        : {global_tokens_per_step / avg:,.1f}")
-            print(f"Per-GPU tokens/sec       : {global_tokens_per_step / avg / world:,.1f}")
+            print(f"Per-NPU tokens/sec       : {global_tokens_per_step / avg / world:,.1f}")
             print(f"A2A wire est             : {A2A_BYTES / completed / avg / 1e9:.1f} GB/s/rank "
                   f"(payload fwd+bwd, tx 侧)")
-        print(f"Peak GPU Mem(GiB)        : {peak:.1f}")
+        print(f"Peak NPU Mem(GiB)        : {peak:.1f}")
     dist.barrier()
+    (receipt_dir / f"complete.rank{rank}.json").write_text(json.dumps(
+        dict(rank=rank, steps=completed, epoch=time.time(), arguments=vars(args),
+             optimizer_state_dtypes=sorted({str(v.dtype) for s in opt.state.values()
+                 for v in s.values() if isinstance(v, torch.Tensor)}) if hasattr(opt, "state") else [])))
+    dist.destroy_process_group()
 
 # ===================== Main =====================
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Qwen3.5 customer EP on Ascend NPU")
     parser.add_argument("--model_name_or_path", type=str, required=True)
-    parser.add_argument("--dataset_type", type=str, choices=["mock_text","mock_vl"], required=True)
+    parser.add_argument("--dataset_type", choices=["mock_text"], required=True)
     parser.add_argument("--seq_len", type=int, default=4096)
-    parser.add_argument("--image_size", type=int, default=384)
     parser.add_argument("--per_device_train_batch_size", type=int, default=1)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=2)
     parser.add_argument("--max_steps", type=int, default=50)
     parser.add_argument("--gradient_checkpointing", action="store_true")
-    # attention backend for the full-attention layers (flash_attention_2 much faster at seq 4k+,
-    # head_dim 256 is supported on sm90); linear-attention layers always use fla triton kernels
-    parser.add_argument("--attn_implementation", type=str, default="flash_attention_2",
-                        choices=["flash_attention_2", "sdpa", "eager"])
-    # ---- EP (expert parallelism) 模式: 见上方 EP 区块; 不走 deepspeed ----
-    parser.add_argument("--ep", action="store_true",
-                        help="EP 模式: ep_size=world_size, 每卡 num_experts/world 个专家, "
-                             "all_to_all dispatch/combine, 复制参数梯度 all-reduce")
-    parser.add_argument("--ep_routing", type=str, default="uniform", choices=["uniform", "real"],
-                        help="uniform=确定性完美均衡路由(压测稳定); real=真实 router(随机数据会塌缩)")
-    parser.add_argument("--ep_expert", type=str, default="bmm", choices=["bmm", "loop", "chunk"],
-                        help="bmm=批量 GEMM+容量钳制+内部重算(快9x); loop=串行逐专家(省显存, 对照); "
-                             "chunk=v5 固定容量填充+comm 流背靠背 a2a(NVLink 流量旋钮)")
-    parser.add_argument("--ep_pad_mult", type=float, default=4.0,
-                        help="chunk: 每目标 rank 容量 = pad_mult × 平均行数; 空槽哨兵零算力 -> "
-                             "纯 NVLink 负载乘数 (mult=1 时等价 bmm 流量)")
-    parser.add_argument("--ep_nchunks", type=int, default=4,
-                        help="chunk: a2a 切分段数 (comm 流背靠背粒度)")
-    parser.add_argument("--ep_capacity", type=float, default=1.5,
-                        help="专家容量钳制倍数 (相对平均行数; uniform 路由不触发丢弃)")
-    parser.add_argument("--ep_opt", type=str, default="master", choices=["master", "bf16"],
-                        help="master=fp32 master权重+fp32 m/v(显存主力~98GiB); bf16=纯bf16 AdamW(省显存)")
-    parser.add_argument("--lr", type=float, default=None, help="EP 学习率 (默认 1e-6)")
-    parser.add_argument("--aux_coef", type=float, default=None,
-                        help="负载均衡 aux loss 系数 (默认取 config.router_aux_loss_coef)")
-    parser.add_argument("--clip", type=float, default=1.0, help="梯度裁剪阈值 (EP)")
+    parser.add_argument("--attn_implementation", choices=["sdpa"], default="sdpa")
+    parser.add_argument("--ep", action="store_true", required=True)
+    parser.add_argument("--ep_routing", choices=["uniform"], default="uniform")
+    parser.add_argument("--ep_expert", choices=["bmm", "chunk"], default="bmm")
+    parser.add_argument("--ep_pad_mult", type=float, default=4.0)
+    parser.add_argument("--ep_nchunks", type=int, default=4)
+    parser.add_argument("--ep_capacity", type=float, default=1.5)
+    parser.add_argument("--ep_opt", choices=["bf16"], default="bf16")
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--aux_coef", type=float, default=None)
+    parser.add_argument("--clip", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--samples", type=int, default=2000, help="mock 样本数 (EP)")
-    # injected by the deepspeed launcher into each rank's argv
-    parser.add_argument("--local_rank", type=int, default=None,
-                        help="Local rank passed by the launcher (falls back to LOCAL_RANK env)")
-
-    # 关键：注入deepspeed参数，支持 --deepspeed_config / --deepspeed
-    parser = deepspeed.add_config_arguments(parser)
+    parser.add_argument("--samples", type=int, default=2000)
+    parser.add_argument("--local_rank", type=int, default=None)
     args = parser.parse_args()
-
-    # rank/world_size from launcher (accelerator has no local_rank()/world_size())
     local_rank = args.local_rank if args.local_rank is not None else int(os.getenv("LOCAL_RANK", "0"))
     world_size = int(os.getenv("WORLD_SIZE", "1"))
-    # device = get_accelerator().device(local_rank)
-    # get_accelerator().set_device(device)
-    device = torch.device(f"cuda:{local_rank}")
-    torch.cuda.set_device(device)
-
-    # reset peak memory
-    torch.cuda.reset_peak_memory_stats(device)
-
-    # Pre-init torch.distributed WITHOUT device_id. DeepSpeed 0.18's comm layer would
-    # otherwise pass device_id to init_process_group, which triggers torch 2.10's eager
-    # NCCL connect (eager_connect_single_device) -- this fails with "Connection refused"
-    # against this cluster's NCCL RDMA/SHARP net plugin. Lazy (first-collective) NCCL
-    # setup works fine, and DeepSpeed skips its own init when dist is already up.
+    device = torch.device(f"{DEVICE_TYPE}:{local_rank}")
+    accelerator.set_device(device)
+    accelerator.reset_peak_memory_stats(device)
     if not torch.distributed.is_initialized():
-        torch.distributed.init_process_group(backend="nccl")
-
-    # optional liger fused kernels (USE_LIGER=1): fused RMSNorm/SwiGLU +
-    # fused-linear-cross-entropy (avoids materializing full-vocab logits: big win
-    # for both memory and kernel-launch count).
-    # NOTE: the patch function must match the model_type -- patches are per-architecture.
-    if os.getenv("USE_LIGER") == "1":
-        from liger_kernel.transformers.monkey_patch import (
-            apply_liger_kernel_to_qwen3_5,
-            apply_liger_kernel_to_qwen3_5_moe,
-            apply_liger_kernel_to_qwen3_vl,
-            apply_liger_kernel_to_qwen3_vl_moe,
-        )
-        _pre_cfg = AutoConfig.from_pretrained(args.model_name_or_path)
-        _mt = getattr(_pre_cfg, "model_type", "")
-        _patch = {
-            "qwen3_5": apply_liger_kernel_to_qwen3_5,
-            "qwen3_5_moe": apply_liger_kernel_to_qwen3_5_moe,
-            "qwen3_vl": apply_liger_kernel_to_qwen3_vl,
-            "qwen3_vl_moe": apply_liger_kernel_to_qwen3_vl_moe,
-        }.get(_mt)
-        if _patch is None:
-            raise ValueError(f"[liger] no patch available for model_type={_mt!r}")
-        _patch()   # class-level patch before from_pretrained; fused-CE swaps the class forward
-        if local_rank == 0:
-            print(f"[liger] fused kernels enabled for model_type={_mt}: rms_norm/swiglu/fused-linear-ce")
-
-    # load model
+        torch.distributed.init_process_group(backend="hccl")
     hf_config = AutoConfig.from_pretrained(args.model_name_or_path)
-    model_type = getattr(hf_config, "model_type", "")
-
-    # ==================== EP 分支 ====================
-    if args.ep:
-        assert args.dataset_type == "mock_text", "EP 模式当前只支持 mock_text"
-        assert world_size > 1, "EP 模式需要多卡 (torchrun --nproc_per_node=8)"
-        num_experts = int(getattr(hf_config, "text_config", hf_config).num_experts)
-        assert num_experts % world_size == 0, \
-            f"{num_experts} experts 不能被 EP={world_size} 整除"
-        import transformers
-        model_cls = getattr(transformers, hf_config.architectures[0])
-        try:
-            model = model_cls.from_pretrained(
-                args.model_name_or_path, torch_dtype=torch.bfloat16,
-                attn_implementation=args.attn_implementation,
-                low_cpu_mem_usage=True)
-        except Exception as e:
-            if local_rank == 0:
-                print(f"[warn] attn_implementation={args.attn_implementation} 加载失败 "
-                      f"({e}), 回退 sdpa", flush=True)
-            model = model_cls.from_pretrained(
-                args.model_name_or_path, torch_dtype=torch.bfloat16,
-                attn_implementation="sdpa", low_cpu_mem_usage=True)
-        torch.cuda.reset_peak_memory_stats(device)
-        run_ep(model, hf_config, args, device, local_rank, world_size)
-        return
-
-    if local_rank == 0:
-        from transformers.utils.import_utils import (
-            is_flash_linear_attention_available, is_causal_conv1d_available)
-        fla_ok = is_flash_linear_attention_available()
-        cc1d_ok = is_causal_conv1d_available()
-        print(f"[attn] fla(fused linear-attn)={'OK' if fla_ok else 'MISSING->slow torch fallback!'}"
-              f" causal_conv1d={'OK' if cc1d_ok else 'missing->conv1d fallback'}"
-              f" full-attn={args.attn_implementation}")
-        if not fla_ok:
-            print("[attn][WARN] pip install flash-linear-attention -- the 48/64 linear-attn layers "
-                  "run a ~10x slower pure-torch fallback without it (low GPU power/util)")
-    if args.dataset_type == "mock_vl":
-        if model_type == "qwen3_vl_moe":
-            model = Qwen3VLMoeForConditionalGeneration.from_pretrained(
-                args.model_name_or_path, torch_dtype=torch.bfloat16,
-                attn_implementation=args.attn_implementation
-            ).to(device)
-        else:
-            model = Qwen3VLForConditionalGeneration.from_pretrained(
-                args.model_name_or_path, torch_dtype=torch.bfloat16,
-                attn_implementation=args.attn_implementation
-            ).to(device)
-    else:
-        model = AutoModelForCausalLM.from_pretrained(
+    assert args.dataset_type == "mock_text", "EP 模式当前只支持 mock_text"
+    assert world_size > 1, "EP 模式需要多卡 (torchrun --nproc_per_node=8)"
+    num_experts = int(getattr(hf_config, "text_config", hf_config).num_experts)
+    assert num_experts % world_size == 0, \
+        f"{num_experts} experts 不能被 EP={world_size} 整除"
+    import transformers
+    model_cls = getattr(transformers, hf_config.architectures[0])
+    try:
+        model = model_cls.from_pretrained(
             args.model_name_or_path, torch_dtype=torch.bfloat16,
-            attn_implementation=args.attn_implementation
-        ).to(device)
-
-    if args.gradient_checkpointing:
-        model.gradient_checkpointing_enable()
-
-    # from_pretrained() returns the model in eval mode. Switch to train mode so that
-    # 1) GradientCheckpointingLayer actually checkpoints activations (requires self.training),
-    #    otherwise full activations are kept and we OOM.
-    # 2) dropout/config paths behave like real training.
-    model.train()
-    # from_pretrained returns the model in eval mode -- GradientCheckpointingLayer only
-    # checkpoints when self.training is True, so without train() the fp32 linear-attention
-    # intermediates of all 64 layers are retained and we OOM.
-    model.train()
-
-    # dataset & dataloader
-    if args.dataset_type == "mock_text":
-        ds = MockTextDataset(seq_len=args.seq_len)
-    else:
-        vision_cfg = getattr(hf_config, "vision_config", None)
-        text_cfg = getattr(hf_config, "text_config", hf_config)
-        ds = MockVLDataset(
-            seq_len=args.seq_len,
-            img_size=args.image_size,
-            patch_size=getattr(vision_cfg, "patch_size", 16),
-            temporal_patch_size=getattr(vision_cfg, "temporal_patch_size", 2),
-            merge_size=getattr(vision_cfg, "spatial_merge_size", 2),
-            image_token_id=getattr(hf_config, "image_token_id", 151655),
-            vocab_size=getattr(text_cfg, "vocab_size", 151936),
-        )
-    train_loader = DataLoader(
-        ds, batch_size=args.per_device_train_batch_size, shuffle=True,
-        collate_fn=vl_collate_fn if args.dataset_type == "mock_vl" else None,
-        num_workers=int(os.getenv("DS_NUM_WORKERS", "0")),
-        persistent_workers=bool(int(os.getenv("DS_NUM_WORKERS", "0"))),
-    )
-
-    # deepspeed init. The json only controls parallelism (zero stage, comm, optimizer);
-    # batch geometry (micro batch / grad accum) is taken from the CLI so the two can
-    # never drift apart silently. DeepSpeed reads batch size fields ONLY from the json
-    # dict (it ignores per_device_train_batch_size/gradient_accumulation_steps on args),
-    # so inject them here before initialize().
-    ds_config = {}
-    ds_config_path = getattr(args, "deepspeed_config", None) or getattr(args, "deepspeed", None)
-    if ds_config_path:
-        with open(ds_config_path) as f:
-            ds_config = json.load(f)
-    ds_config["train_micro_batch_size_per_gpu"] = args.per_device_train_batch_size
-    ds_config["gradient_accumulation_steps"] = args.gradient_accumulation_steps
-    ds_config.pop("train_batch_size", None)  # derived: micro * gas * world_size
-    # we pass the config dict ourselves -- clear it on args or deepspeed.initialize()
-    # asserts on "configs in both args and function call"
-    args.deepspeed_config = None
-    if hasattr(args, "deepspeed"):
-        args.deepspeed = None
-    model, optimizer, _, _ = deepspeed.initialize(args=args, model=model,
-                                                  model_parameters=model.parameters(),
-                                                  config=ds_config)
-
-    # optional torch.compile via the DeepSpeed-sanctioned path (USE_COMPILE=1):
-    # compile AFTER engine init (params already ZeRO-3-partitioned, gather hooks in place).
-    # NOTE: compile must happen after initialize -- wrapping the model before init breaks
-    # ZeRO-3's parameter-dict injection (`_in_forward` AttributeError in engine.forward).
-    # DeepCompile (compile.deepcompile=true) is blocked on torch>=2.9, so this is the
-    # plain-inductor fallback on the engine module.
-    if os.getenv("USE_COMPILE") == "1":
-        model.compile()
+            attn_implementation=args.attn_implementation,
+            low_cpu_mem_usage=True)
+    except Exception as e:
         if local_rank == 0:
-            print("[engine.compile()] enabled (post-init inductor; DeepCompile z3 path blocked on torch>=2.9)")
-
-    step_times = []
-    tokens_per_micro_step = args.seq_len * args.per_device_train_batch_size
-    gas = model.gradient_accumulation_steps()
-    if local_rank == 0 and gas != args.gradient_accumulation_steps:
-        print(f"[WARN] --gradient_accumulation_steps={args.gradient_accumulation_steps} != DeepSpeed config "
-              f"gradient_accumulation_steps={gas}; using {gas} for token accounting.")
-    global_tokens_per_step = tokens_per_micro_step * world_size * gas
-
-    completed_steps = 0
-    t_step_start = None
-
-    # optional torch.profiler, enabled with DS_PROFILE=1 (profiles 3 optimizer steps after warmup)
-    profiler = None
-    if os.getenv("DS_PROFILE") == "1" and local_rank == 0:
-        from torch.profiler import profile, ProfilerActivity
-        profiler = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])
-
-    for step, batch in enumerate(train_loader):
-        # start timing on the first micro-batch of each optimizer step
-        if t_step_start is None:
-            t_step_start = time.time()
-
-        if profiler is not None and step == 24:   # ~12 optimizer steps in, steady state
-            profiler.start()
-        if profiler is not None and step == 30:   # 3 optimizer steps (6 micro) captured
-            profiler.stop()
-
-        for k, v in batch.items():
-            batch[k] = v.to(device)
-
-        outputs = model(**batch, use_cache=False)
-        loss = outputs.loss
-        model.backward(loss)
-        # Engine.step() only applies the optimizer update (and zero_grad)
-        # when a gradient-accumulation boundary is reached.
-        model.step()
-
-        # one optimizer step = gradient_accumulation_steps micro-batches
-        if model.global_steps > completed_steps:
-            completed_steps = model.global_steps
-            step_cost = time.time() - t_step_start
-            t_step_start = None
-
-            # warmup: skip first 10 optimizer steps
-            if completed_steps > 10:
-                step_times.append(step_cost)
-                tps = global_tokens_per_step / step_cost
-                if local_rank == 0:
-                    print(f"[Step {completed_steps:02d}] step_time={step_cost:.3f}s, global_tps={tps:.2f}")
-
-            if completed_steps >= args.max_steps:
-                break
-
-    if profiler is not None:
-        profiler.export_chrome_trace("ds_moe_trace.json")
-        print("trace saved to ds_moe_trace.json")
-
-    if os.getenv("DS_MEMSTATS") == "1" and local_rank == 0:
-        ms = torch.cuda.memory_stats(device)
-        keys = ["allocated_bytes.all.peak", "reserved_bytes.all.peak",
-                "num_alloc_retries", "num_ooms", "num_device_alloc", "num_device_free",
-                "segment.all.current"]
-        print("\n===== ALLOCATOR STATS =====")
-        for k in keys:
-            if k in ms:
-                v = ms[k]
-                print(f"{k:34s}: {v/2**30:8.2f} GiB" if "bytes" in k else f"{k:34s}: {v:8d}")
-
-    # summary
-    peak_mem_mb = torch.cuda.max_memory_allocated(device) / 1024 /1024
-    if local_rank == 0:
-        avg_step = sum(step_times) / len(step_times)
-        avg_global_tps = global_tokens_per_step / avg_step
-        avg_per_gpu_tps = avg_global_tps / world_size
-        print("\n===== BENCHMARK FINAL RESULT =====")
-        print(f"Average step time      : {avg_step:.3f} s")
-        print(f"Global tokens/sec      : {avg_global_tps:.2f}")
-        print(f"Per-GPU tokens/sec     : {avg_per_gpu_tps:.2f}")
-        print(f"World size (GPU count) : {world_size}")
-        print(f"Peak GPU Mem(MB)       : {peak_mem_mb:.2f}")
+            print(f"[warn] attn_implementation={args.attn_implementation} 加载失败 "
+                  f"({e}), 回退 sdpa", flush=True)
+        model = model_cls.from_pretrained(
+            args.model_name_or_path, torch_dtype=torch.bfloat16,
+            attn_implementation="sdpa", low_cpu_mem_usage=True)
+    accelerator.reset_peak_memory_stats(device)
+    run_ep(model, hf_config, args, device, local_rank, world_size)
+    return
 
 if __name__ == "__main__":
     main()

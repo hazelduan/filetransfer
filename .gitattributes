@@ -4,3 +4,5 @@
 *.json text eol=lf
 # Preserve the original archive bytes, including CRLF, in the initial folder.
 qwen35-ep/* -text
+# Keep inherited Python training lines comparable in PR diffs.
+qwen35-ep/source/*/train_bench.py -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
