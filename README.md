@@ -13,4 +13,4 @@
 
 训练入口保留单机与双机两个历史版本，各有不同的日志取值和计时位置；可执行 EP 核心已与归档源码按 AST 核对。去掉非本次场景的 DeepSpeed/VL 训练入口、FP32 master 优化器、tiny/Liger 路径、旧监控脚本和依赖源码副本。运行环境由公开镜像提供，Git 仓库只保留四场景代码、指标和说明。
 
-下一阶段的[优化分支](https://github.com/hazelduan/filetransfer/tree/codex/qwen35-ep-optimized)以本分支为 PR 基线，直接展示计算、通信和重算的差异。
+下一阶段的[优化分支](https://github.com/hazelduan/filetransfer/tree/qwen35-ep-optimized)以本分支为 PR 基线，直接展示计算、通信和重算的差异。
