@@ -15,4 +15,4 @@
 
 数值来自归档实测，采用排除前 5 步后的完整稳态窗口。这次整理通过源码、启动参数及历史 MFU 校验，没有重跑 NPU，也没有把短测结果写成 300 步或业务质量验收。
 
-原始代码在 [main 分支](https://github.com/hazelduan/filetransfer/tree/main/qwen35-ep)，NPU 原版在[适配分支](https://github.com/hazelduan/filetransfer/tree/codex/qwen35-ep-npu-baseline)。优化 PR 以适配分支为目标，便于逐阶段讲解。
+原始代码在 [main 分支](https://github.com/hazelduan/filetransfer/tree/main/qwen35-ep)，NPU 原版在[适配分支](https://github.com/hazelduan/filetransfer/tree/qwen35-ep-npu-baseline)。优化 PR 以适配分支为目标，便于逐阶段讲解。

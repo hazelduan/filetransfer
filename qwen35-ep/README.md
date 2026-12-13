@@ -12,7 +12,7 @@
 ## 1. 检出当前阶段，进入镜像
 
 ```bash
-git clone --branch codex/qwen35-ep-optimized https://github.com/hazelduan/filetransfer.git
+git clone --branch qwen35-ep-optimized https://github.com/hazelduan/filetransfer.git
 cd filetransfer
 ```
 
