@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+# Preserve the original archive bytes, including CRLF, in the initial folder.
+qwen35-ep/* -text

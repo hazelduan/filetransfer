@@ -1,0 +1,19 @@
+{
+  "archive": "mock-Qwen3.5-35B-A3B.zip",
+  "archive_sha256": "949908f73740d8d347aca56a82bd2cf7e5b6263e9b774bc7d6878ad4f65559a5",
+  "files": {
+    "ds_dense.json": "9586d01a4f5d943bb88ec77d5768b14df5f7069e51c61fece4f56b4b4aa6908e",
+    "ds_z3.json": "eb5a1507a37a2333580b21071a290a36361f7880b79e205a57c1cd43fe578bad",
+    "monitor.sh": "cc664f294fe8b1cfd28ee19b2dec492af4782aefeca0a3bfb1175e1b32caaa35",
+    "nvlink_bw.sh": "75654d14ccedb906a32eb6895f8f7f69428086b83d7f0f4a97f60f119461fb6e",
+    "run_ep16.sh": "58b650b8124ad34b6ca555ab0f3e64962586823bf1cec96eb4b8fce8a85d90d7",
+    "run_ep8.sh": "10af9078c01d4a44914f7db9235b74ec5c5d6728e23f18c5875370aa4bcccb83",
+    "run_ep8_bs.sh": "d5e48896456891bfcd8c247c5dbd92632649ef2a581c0f4ba45ca74a70c2ab32",
+    "train_bench.py": "216938cc7f3062347033044235b4f83e99cb8d21bbfa9c4c0900660ad8246b65"
+  },
+  "excluded": [
+    "__pycache__/train_bench.cpython-312.pyc",
+    "empty directories"
+  ],
+  "source_bytes_changed": false
+}
