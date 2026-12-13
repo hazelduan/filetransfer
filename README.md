@@ -1,16 +1,18 @@
-# Qwen3.5 客户 EP：NPU 原版四场景
+# Qwen3.5 客户 EP：四场景优化方案
 
-本分支把客户 CUDA/NCCL 代码适配到 Ascend，并保留历史原版四场景的 EP 分发、容量、计算、优化器和训练语义。[运行代码与四条启动命令](qwen35-ep/) · [逐项适配说明](docs/NPU适配说明.md) · [最原始 GPU 代码](https://github.com/hazelduan/filetransfer/tree/main/qwen35-ep)
+本分支在 NPU 适配版上引入有效 token 通信、固定路由计划、原生计算内核和重算复用。[四场景启动说明](qwen35-ep/) · [优化方案与代码阅读顺序](docs/优化方案讲解.md) · [NPU 适配说明](docs/NPU适配说明.md)
 
-| 场景 | SEQ | GAS | 历史步数 | 秒/步 | MFU |
+| 场景 | 原版 MFU | 优化 MFU | 原版秒/步 | 优化秒/步 | 优化步数 |
 |---|---:|---:|---:|---:|---:|
-| 单机 8 卡，带 padding | 2464 | 8 | 300 | 15.077 | **5.49%** |
-| 单机 8 卡，非 padding | 10144 | 8 | 300 | 19.225 | **19.58%** |
-| 双机 16 卡，带 padding | 2464 | 4 | 300 | 5.923 | **6.99%** |
-| 双机 16 卡，非 padding | 10144 | 4 | 238 / 目标 300 | 9.915 | **18.98%** |
+| 单机 8 卡，带 padding | 5.49% | **26.62%** | 15.077 | 3.112 | 24 |
+| 单机 8 卡，非 padding | 19.58% | **31.00%** | 19.225 | 12.145 | 32 |
+| 双机 16 卡，带 padding | 6.99% | **25.07%** | 5.923 | 1.652 | 30 |
+| 双机 16 卡，非 padding | 18.98% | **29.86%** | 9.915 | 6.302 | 24 |
 
-表中为归档实测结果。这次提交做代码整理和本地校验，没有重新进行 NPU 性能测量。双机非 padding 的 238 步是历史结束位置，启动脚本默认保持这一窗口。
+四组均保留客户的 SEQ、MBS、GAS、uniform Top-8、BF16 AdamW、`ep_pad_mult=16`、`ep_nchunks=2` 及非 padding 的整层 checkpoint 配置。带 padding 仍按原容量分配逻辑处理 token，物理通信只传有效行；这会降低实际填充通信量，需要在演示时说明。
 
-训练入口保留单机与双机两个历史版本，各有不同的日志取值和计时位置；可执行 EP 核心已与归档源码按 AST 核对。去掉非本次场景的 DeepSpeed/VL 训练入口、FP32 master 优化器、tiny/Liger 路径、旧监控脚本和依赖源码副本。运行环境由公开镜像提供，Git 仓库只保留四场景代码、指标和说明。
+前三组对应历史 r11，双机非 padding 对应 r15。三个完全相同的优化模块已合并到 `source/common/`；两版内核中影响投影重算复用的差异保留。双机共用 r15 训练入口：带 padding 不启用整层 checkpoint，仍加载 r11 内核；其有效训练路径与 r11 一致。
 
-下一阶段的[优化分支](https://github.com/hazelduan/filetransfer/tree/qwen35-ep-optimized)以本分支为 PR 基线，直接展示计算、通信和重算的差异。
+数值来自归档实测，采用排除前 5 步后的完整稳态窗口。这次整理通过源码、启动参数及历史 MFU 校验，没有重跑 NPU，也没有把短测结果写成 300 步或业务质量验收。
+
+原始代码在 [main 分支](https://github.com/hazelduan/filetransfer/tree/main/qwen35-ep)，NPU 原版在[适配分支](https://github.com/hazelduan/filetransfer/tree/qwen35-ep-npu-baseline)。优化 PR 以适配分支为目标，便于逐阶段讲解。

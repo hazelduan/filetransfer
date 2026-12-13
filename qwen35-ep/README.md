@@ -1,18 +1,18 @@
-# NPU 原版四场景复现
+# 优化版四场景复现
 
 | 场景 | 启动脚本 | SEQ | GAS | 默认步数 | 历史秒/步 | 历史 MFU |
 |---|---|---:|---:|---:|---:|---:|
-| 单机 8 卡，带 padding | `launch/ep8-padded.sh` | 2464 | 8 | 300 | 15.077 | **5.49%** |
-| 单机 8 卡，非 padding | `launch/ep8-unpadded.sh` | 10144 | 8 | 300 | 19.225 | **19.58%** |
-| 双机 16 卡，带 padding | `launch/ep16-padded.sh` | 2464 | 4 | 300 | 5.923 | **6.99%** |
-| 双机 16 卡，非 padding | `launch/ep16-unpadded.sh` | 10144 | 4 | 238 | 9.915 | **18.98%** |
+| 单机 8 卡，带 padding | `launch/ep8-padded.sh` | 2464 | 8 | 24 | 3.112 | **26.62%** |
+| 单机 8 卡，非 padding | `launch/ep8-unpadded.sh` | 10144 | 8 | 32 | 12.145 | **31.00%** |
+| 双机 16 卡，带 padding | `launch/ep16-padded.sh` | 2464 | 4 | 30 | 1.652 | **25.07%** |
+| 双机 16 卡，非 padding | `launch/ep16-unpadded.sh` | 10144 | 4 | 24 | 6.302 | **29.86%** |
 
 带 padding 固定 `SEQ=2464`、chunk、`ep_pad_mult=16`、`ep_nchunks=2`；非 padding 固定 `SEQ=10144`、bmm 和 `--gradient_checkpointing`。MBS 1，单机 GAS 8，双机 GAS 4，每优化器步全局 64 条序列。每条脚本直接调用 `torch.distributed.run`，没有统一外层调度器。
 
 ## 1. 检出当前阶段，进入镜像
 
 ```bash
-git clone --branch qwen35-ep-npu-baseline https://github.com/hazelduan/filetransfer.git
+git clone --branch qwen35-ep-optimized https://github.com/hazelduan/filetransfer.git
 cd filetransfer
 ```
 
@@ -125,5 +125,3 @@ bash /work/filetransfer/qwen35-ep/launch/ep16-unpadded.sh 1
 可以直接进入 `qwen35-ep` 运行相同脚本。环境需具备镜像中的同版 CANN、torch_npu、Transformers、FLA-NPU OPP 和兼容/算子模块；通过 `NPU_PYTHON`、`NPU_CANN_ENV`、`NPU_FLA_PATH`、`NPU_RUNTIME_ROOT` 指定实际位置。运行时依赖的目录结构与镜像 `/opt/qwen35-ep/runtime` 一致。
 
 这次整理未重测 NPU 性能。MFU 是历史实测结果；新机器需具备可比的硬件、网络、权重与环境，再用实际日志复算。
-
-原版双机非 padding 历史目标为 300 步，在第 238 步结束。脚本默认 238；要测满 300，在两端加 `STEPS=300`，比较历史窗口时用 `measure_mfu.py --last-step 238`。

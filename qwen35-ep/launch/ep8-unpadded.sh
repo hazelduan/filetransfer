@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# original-ep8-unpadded | customer-ep8-unpadded-steps300-20261205-r1
+# optimized-ep8-unpadded | mfu30-ep8-long-tiled
 set -eo pipefail
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -16,8 +16,8 @@ node_rank=0
 master_addr=${MASTER_ADDR:-127.0.0.1}
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-case_id=original-ep8-unpadded
-steps=${STEPS:-300}
+case_id=optimized-ep8-unpadded
+steps=${STEPS:-32}
 if [[ ! $steps =~ ^[1-9][0-9]*$ ]]; then
     printf 'STEPS must be a positive integer.\n' >&2
     exit 2
@@ -46,7 +46,7 @@ fi
 export PATH="$(dirname -- "$python"):$PATH"
 runtime=${NPU_RUNTIME_ROOT:-/opt/qwen35-ep/runtime}
 compat="$runtime/compat"
-export PYTHONPATH="$runtime/deepspeed:$compat/deps/mindspeed-ops:$fla:$compat/source/ms-swift:$compat/source/FSDPTurbo-ceaux-20261203${NPU_TRANSFORMERS_SITE:+:$NPU_TRANSFORMERS_SITE}${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$root/source/common:$root/source/v1-r11:$runtime/deepspeed:$compat/deps/mindspeed-ops:$fla:$compat/source/ms-swift:$compat/source/FSDPTurbo-ceaux-20261203${NPU_TRANSFORMERS_SITE:+:$NPU_TRANSFORMERS_SITE}${PYTHONPATH:+:$PYTHONPATH}"
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export DS_ACCELERATOR=npu PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
@@ -60,7 +60,9 @@ fi
 unset BENCH_TINY USE_LIGER USE_COMPILE DS_PROFILE BENCH_OPTIMIZATIONS BENCH_EP_SPEED
 unset BENCH_EP_V1_TUNING BENCH_EP_V1_REPLAY BENCH_EP_PAD_TRANSPORT BENCH_EP_GDN_CHECKPOINT
 export BENCH_NATIVE_GDN=1 BENCH_OPT_AUDIT=0
-
+export BENCH_OPTIMIZATIONS=gdn,gmm,ce,nockpt BENCH_EP_SPEED=packed-tiled-head
+export BENCH_EP_V1_TUNING=gather BENCH_EP_V1_REPLAY=none
+export BENCH_EP_PAD_TRANSPORT=chunk BENCH_EP_GDN_CHECKPOINT=0
 
 run_dir=${BENCH_RUN_DIR:-"$PWD/runs/$case_id/node$node_rank"}
 cache=${NPU_BENCH_CACHE_DIR:-"$PWD/cache"}

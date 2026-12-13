@@ -1,0 +1,290 @@
+[
+  {
+    "key": "padding-elision",
+    "title": "去掉填充空槽主导的组合",
+    "scope": "双机带 padding；同时引入固定路由计划及去掉专家额外重算",
+    "before": {
+      "seq": 2464,
+      "world": 16,
+      "gas": 4,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 5.884597587585449,
+      "tokens_per_second": 26798.09411822591,
+      "mfu_percent": 7.0369614184030835,
+      "a2a_tx_bytes_per_rank_per_step": 827184906240.0,
+      "peak_allocated_gib": 65.50361919403076,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 2464,
+      "world": 16,
+      "gas": 4,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 2.07509708404541,
+      "tokens_per_second": 75994.51669633259,
+      "mfu_percent": 19.955541600944432,
+      "a2a_tx_bytes_per_rank_per_step": 51673825280.0,
+      "peak_allocated_gib": 68.2950348854065,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 64.73680564966452
+  },
+  {
+    "key": "initial-kernels-pad",
+    "title": "早期原生计算组合",
+    "scope": "单机带 padding；GDN/卷积、GMM、LM Head/CE 联合",
+    "before": {
+      "seq": 2464,
+      "world": 8,
+      "gas": 8,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 15.129348087310792,
+      "tokens_per_second": 10423.185393709196,
+      "mfu_percent": 5.47408731000083,
+      "a2a_tx_bytes_per_rank_per_step": 1654369812480.0,
+      "peak_allocated_gib": 84.68416357040405,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 2464,
+      "world": 8,
+      "gas": 8,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 11.580892960230509,
+      "tokens_per_second": 13616.911972292435,
+      "mfu_percent": 7.151380524605494,
+      "a2a_tx_bytes_per_rank_per_step": 1654369812480.0,
+      "peak_allocated_gib": 80.50361919403076,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 23.454117828490073
+  },
+  {
+    "key": "gather",
+    "title": "All-Gather / Reduce-Scatter 替换",
+    "scope": "单机非 padding；同构硬件但不同机器",
+    "before": {
+      "seq": 10144,
+      "world": 8,
+      "gas": 8,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 14.107064024607341,
+      "tokens_per_second": 46020.63185277635,
+      "mfu_percent": 26.68387536036656,
+      "a2a_tx_bytes_per_rank_per_step": 638205296640.0,
+      "peak_allocated_gib": 58.21626663208008,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 10144,
+      "world": 8,
+      "gas": 8,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 12.582058429718018,
+      "tokens_per_second": 51598.552305765275,
+      "mfu_percent": 29.918088541396934,
+      "a2a_tx_bytes_per_rank_per_step": 0.0,
+      "peak_allocated_gib": 58.2174768447876,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 10.810226651195565
+  },
+  {
+    "key": "static-route",
+    "title": "路由缓存与去掉专家内部重算",
+    "scope": "单机非 padding；联合对照",
+    "before": {
+      "seq": 10144,
+      "world": 8,
+      "gas": 8,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 15.649179045359293,
+      "tokens_per_second": 41485.62669762045,
+      "mfu_percent": 24.054369691997522,
+      "a2a_tx_bytes_per_rank_per_step": 638205296640.0,
+      "peak_allocated_gib": 63.1356143951416,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 10144,
+      "world": 8,
+      "gas": 8,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 14.05554928779602,
+      "tokens_per_second": 46189.30122949327,
+      "mfu_percent": 26.781673944267432,
+      "a2a_tx_bytes_per_rank_per_step": 638205296640.0,
+      "peak_allocated_gib": 63.238534927368164,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 10.18347194408168
+  },
+  {
+    "key": "merge",
+    "title": "合并本地专家批次",
+    "scope": "单机带 padding；保留逻辑两块",
+    "before": {
+      "seq": 2464,
+      "world": 8,
+      "gas": 8,
+      "steps": 24,
+      "timed_steps": 19,
+      "seconds": 4.118543273524234,
+      "tokens_per_second": 38289.266259198404,
+      "mfu_percent": 20.10889940278929,
+      "a2a_tx_bytes_per_rank_per_step": 103347650560.0,
+      "peak_allocated_gib": 78.02142524719238,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 2464,
+      "world": 8,
+      "gas": 8,
+      "steps": 24,
+      "timed_steps": 19,
+      "seconds": 3.7090764924099573,
+      "tokens_per_second": 42516.243685645226,
+      "mfu_percent": 22.328839144409713,
+      "a2a_tx_bytes_per_rank_per_step": 103347650560.0,
+      "peak_allocated_gib": 78.02179098129272,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 9.942029351652204
+  },
+  {
+    "key": "projection-replay",
+    "title": "checkpoint 中复用投影",
+    "scope": "双机非 padding",
+    "before": {
+      "seq": 10144,
+      "world": 16,
+      "gas": 4,
+      "steps": 24,
+      "timed_steps": 19,
+      "seconds": 6.576540545413368,
+      "tokens_per_second": 98716.9463210834,
+      "mfu_percent": 28.61923647652907,
+      "a2a_tx_bytes_per_rank_per_step": 212735098880.0,
+      "peak_allocated_gib": 68.98328685760498,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 10144,
+      "world": 16,
+      "gas": 4,
+      "steps": 24,
+      "timed_steps": 19,
+      "seconds": 6.302436790968242,
+      "tokens_per_second": 103010.31514197242,
+      "mfu_percent": 29.86393601541399,
+      "a2a_tx_bytes_per_rank_per_step": 212735098880.0,
+      "peak_allocated_gib": 79.43133735656738,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 4.167901840676591
+  },
+  {
+    "key": "comm-replay",
+    "title": "扩大 checkpoint 通信复用",
+    "scope": "双机非 padding；派发和回收均复用",
+    "before": {
+      "seq": 10144,
+      "world": 16,
+      "gas": 4,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 7.0401522795359295,
+      "tokens_per_second": 92216.18712525844,
+      "mfu_percent": 26.73458777500668,
+      "a2a_tx_bytes_per_rank_per_step": 292510760960.0,
+      "peak_allocated_gib": 49.40768241882324,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 10144,
+      "world": 16,
+      "gas": 4,
+      "steps": 20,
+      "timed_steps": 15,
+      "seconds": 6.814235321680704,
+      "tokens_per_second": 95273.49282088976,
+      "mfu_percent": 27.620937666743803,
+      "a2a_tx_bytes_per_rank_per_step": 212735098880.0,
+      "peak_allocated_gib": 67.98192977905273,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 3.2089782846304704
+  },
+  {
+    "key": "input-major",
+    "title": "专家权重 input-major 布局",
+    "scope": "单机带 padding",
+    "before": {
+      "seq": 2464,
+      "world": 8,
+      "gas": 8,
+      "steps": 30,
+      "timed_steps": 25,
+      "seconds": 3.250960168838501,
+      "tokens_per_second": 48507.51526012742,
+      "mfu_percent": 25.475357455063172,
+      "a2a_tx_bytes_per_rank_per_step": 0.0,
+      "peak_allocated_gib": 77.3510308265686,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 2464,
+      "world": 8,
+      "gas": 8,
+      "steps": 30,
+      "timed_steps": 25,
+      "seconds": 3.1659072494506835,
+      "tokens_per_second": 49810.68223883117,
+      "mfu_percent": 26.15975954055613,
+      "a2a_tx_bytes_per_rank_per_step": 0.0,
+      "peak_allocated_gib": 77.3510308265686,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 2.616239971288392
+  },
+  {
+    "key": "tiled-ce",
+    "title": "词表分片与 logits 原位梯度",
+    "scope": "单机带 padding",
+    "before": {
+      "seq": 2464,
+      "world": 8,
+      "gas": 8,
+      "steps": 24,
+      "timed_steps": 19,
+      "seconds": 3.1778245599646318,
+      "tokens_per_second": 49623.88483829803,
+      "mfu_percent": 26.061656586307926,
+      "a2a_tx_bytes_per_rank_per_step": 0.0,
+      "peak_allocated_gib": 77.3510308265686,
+      "finite_loss": true
+    },
+    "after": {
+      "seq": 2464,
+      "world": 8,
+      "gas": 8,
+      "steps": 24,
+      "timed_steps": 19,
+      "seconds": 3.1117072105407715,
+      "tokens_per_second": 50678.28986795792,
+      "mfu_percent": 26.6154129452753,
+      "a2a_tx_bytes_per_rank_per_step": 0.0,
+      "peak_allocated_gib": 75.06014728546143,
+      "finite_loss": true
+    },
+    "step_reduction_pct": 2.080585261276857
+  }
+]
