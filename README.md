@@ -5,8 +5,8 @@
 | 阶段 | 阅读入口 | 作用 |
 |---|---|---|
 | 1. 客户原始 GPU 代码 | [qwen35-ep/](qwen35-ep/) | 本分支保留原始 8 个源码/配置文件 |
-| 2. NPU 原版四场景跑通 | [适配分支](https://github.com/hazelduan/filetransfer/tree/codex/qwen35-ep-npu-baseline) | 第一个 PR 对比本分支，展示 CUDA/NCCL 到 NPU/HCCL 的适配 |
-| 3. NPU 四场景优化 | [优化分支](https://github.com/hazelduan/filetransfer/tree/codex/qwen35-ep-optimized) | 第二个 PR 以适配分支为基线，展示计算、通信与重算优化 |
+| 2. NPU 原版四场景跑通 | [适配分支](https://github.com/hazelduan/filetransfer/tree/qwen35-ep-npu-baseline) | 第一个 PR 对比本分支，展示 CUDA/NCCL 到 NPU/HCCL 的适配 |
+| 3. NPU 四场景优化 | [优化分支](https://github.com/hazelduan/filetransfer/tree/qwen35-ep-optimized) | 第二个 PR 以适配分支为基线，展示计算、通信与重算优化 |
 
 ## 客户原始版本
 
