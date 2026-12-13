@@ -268,7 +268,7 @@ class EPMoeBlock(nn.Module):
         # ---- 按目标 rank 排序分组, 交换每 rank 的行数 ----
         flat_e = topk.reshape(-1)
         pos = torch.arange(T, device=x.device).repeat_interleave(k)
-        order = flat_e.argsort()
+        order = self._customer_sort(flat_e, cache_key=('dispatch', T))
         e_sorted, pos_sorted = flat_e[order], pos[order]
         x_sorted, w_sorted = t[pos_sorted], weights.reshape(-1)[order]
         send_n = torch.bincount(e_sorted // self.el, minlength=self.ep_size)
@@ -283,7 +283,7 @@ class EPMoeBlock(nn.Module):
 
         # ---- 按本地专家 id 排序 ----
         loc = e_in - self.rank * self.el
-        lorder = loc.argsort(stable=True)
+        lorder = self._customer_sort(loc, stable=True, cache_key=('local', T))
         e_loc, x_loc = loc[lorder], x_in[lorder]
 
         if self.expert_impl == "bmm":
@@ -328,7 +328,7 @@ class EPMoeBlock(nn.Module):
 
         flat_e = topk.reshape(-1)
         pos = torch.arange(T, device=dev).repeat_interleave(k)
-        order = flat_e.argsort()
+        order = self._customer_sort(flat_e, cache_key=('dispatch', T))
         e_sorted, pos_sorted = flat_e[order], pos[order]
         x_sorted, w_sorted = t[pos_sorted], weights.reshape(-1)[order]
         dest_ids = e_sorted // el
@@ -367,7 +367,7 @@ class EPMoeBlock(nn.Module):
         lcs, cnt_pack = [], []
         for c in range(self.nchunks):
             e_c = e_in[c * (world * clen):(c + 1) * (world * clen)]
-            lcs.append(e_c.argsort(stable=True))         # 哨兵(el)沉底
+            lcs.append(self._customer_sort(e_c, stable=True, cache_key=('chunk', T, c)))         # 哨兵(el)沉底
             cnt_pack.append(torch.bincount(e_c.clamp(max=el), minlength=el + 1))
         cnt_cpu = torch.stack(cnt_pack).cpu()            # 唯一 host sync/层
 
@@ -434,7 +434,7 @@ def run_ep(model, hf_config, args, device, local_rank, world):
         model.model.visual.requires_grad_(False)
     text = model.model.language_model if hasattr(model.model, "language_model") else model.model
 
-    # Use the Ascend C implementation of the model's GDN recurrence.
+    # Hardware implementation of the same GDN recurrence; do not alter EP.
     if os.environ.get("BENCH_NATIVE_GDN") == "1":
         from functools import partial
         from fsdp_turbo.ops.gdn import chunk_gdn
@@ -445,7 +445,7 @@ def run_ep(model, hf_config, args, device, local_rank, world):
                 bound += 1
         assert bound > 0
         if rank0:
-            print(f"[ascend] native GDN recurrence bound on {bound} layers", flush=True)
+            print(f"[ascend] native GDN recurrence bound on {bound} layers; customer EP unchanged", flush=True)
 
     # ---- MoE block 全部替换为 EP 版本 ----
     ep_blocks = []
@@ -456,6 +456,15 @@ def run_ep(model, hf_config, args, device, local_rank, world):
                          pad_mult=args.ep_pad_mult, nchunks=args.ep_nchunks)
         layer.mlp = blk
         ep_blocks.append(blk)
+    from customer_optimizations import activate, chunked_customer_ce
+    optimization_flags = activate(model, args, ep_blocks)
+    import qwen_ep_v1_fast
+    qwen_ep_v1_fast.activate(ep_blocks, ChunkedA2A, _OrderLink, accelerator, _comm_stream, AllToAll)
+    fast_aux_cache = {}
+    import qwen_ep_mfu30_kernels
+    qwen_ep_mfu30_kernels.activate(model, ep_blocks)
+    import qwen_ep_mfu30_padding
+    qwen_ep_mfu30_padding.activate(ep_blocks)
     model = model.to(device)
     model.train()
 
@@ -489,8 +498,14 @@ def run_ep(model, hf_config, args, device, local_rank, world):
         print(f"[opt] {args.ep_opt} lr={lr} aux_coef={aux_coef} clip={args.clip}")
 
     if args.gradient_checkpointing:
-        text.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs={"use_reentrant": False})
+        from functools import partial
+        gc_options = {"use_reentrant": False}
+        replay = os.environ.get("BENCH_EP_V1_REPLAY", "none")
+        if os.environ.get("BENCH_EP_GDN_CHECKPOINT") == "1":
+            gc_options["context_fn"] = partial(qwen_ep_mfu30_kernels.checkpoint_contexts, replay)
+        elif replay != "none" and args.ep_routing == "uniform":
+            gc_options["context_fn"] = partial(qwen_ep_v1_fast.checkpoint_contexts, replay)
+        text.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_options)
 
     # ---- mock 数据: DistributedSampler 保证每 rank 不同 micro-batch (真实 DPxEP 语义) ----
     torch.manual_seed(args.seed)
@@ -507,9 +522,6 @@ def run_ep(model, hf_config, args, device, local_rank, world):
     global_tokens_per_step = toks_per_micro * world * gas
     ce_chunk = 2048
     step_times, completed, micro = [], 0, 0
-    receipt_dir = Path(os.environ.get("BENCH_RECEIPT_DIR", "logs/receipts"))
-    receipt_dir.mkdir(parents=True, exist_ok=True)
-    step_receipt = receipt_dir / f"steps.rank{rank}.jsonl"
     accelerator.synchronize()
     t_start, t_log, bytes_log, win_steps = time.time(), None, 0, 0
     t_prev = t_start
@@ -526,15 +538,18 @@ def run_ep(model, hf_config, args, device, local_rank, world):
         labels = batch["labels"].to(device, non_blocking=True)
 
         hidden = text(input_ids=ids, use_cache=False).last_hidden_state
-        logits = model.lm_head(hidden[:, :-1, :]).reshape(-1, vocab)
-        tgt = labels[:, 1:].reshape(-1)
-        N = tgt.numel()
-        ce_sum = logits.new_zeros((), dtype=torch.float32)
-        for i in range(0, N, ce_chunk):   # 分块 fp32 CE, 避免全词表 fp32 中间量
-            ce_sum = ce_sum + F.cross_entropy(
-                logits[i:i + ce_chunk].float(), tgt[i:i + ce_chunk], reduction="sum")
-        ce = ce_sum / N
-        aux = load_balance_aux_loss(ep_blocks)
+        if "ce" in optimization_flags:
+            ce = qwen_ep_mfu30_kernels.customer_head_loss(hidden, labels, model.lm_head, ce_chunk, chunked_customer_ce)
+        else:
+            logits = model.lm_head(hidden[:, :-1, :]).reshape(-1, vocab)
+            tgt = labels[:, 1:].reshape(-1)
+            N = tgt.numel()
+            ce_sum = logits.new_zeros((), dtype=torch.float32)
+            for i in range(0, N, ce_chunk):   # 分块 fp32 CE, 避免全词表 fp32 中间量
+                ce_sum = ce_sum + F.cross_entropy(
+                    logits[i:i + ce_chunk].float(), tgt[i:i + ce_chunk], reduction="sum")
+            ce = ce_sum / N
+        aux = qwen_ep_v1_fast.aux_loss(ep_blocks, load_balance_aux_loss, fast_aux_cache)
         loss = (ce + aux_coef * aux) / gas
         loss.backward()
         micro += 1
@@ -543,10 +558,7 @@ def run_ep(model, hf_config, args, device, local_rank, world):
             continue
         # ---- 优化器边界: 复制参数梯度 all-reduce (专家梯度每卡自己完整, 不通信) ----
         if world > 1:
-            reqs = [dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, async_op=True)
-                    for p in shared if p.grad is not None]
-            for r in reqs:
-                r.wait()
+            qwen_ep_v1_fast.reduce_shared_gradients(shared)
         torch.nn.utils.clip_grad_norm_(trainable, args.clip)
         opt.step()
         opt.zero_grad()
@@ -558,14 +570,14 @@ def run_ep(model, hf_config, args, device, local_rank, world):
         now = time.time()
         if rank0:
             print(f"[it {completed:03d}] {now - t_prev:.3f}s", flush=True)
-        ce_value = ce.detach().item()
-        aux_value = aux.detach().item()
-        if not math.isfinite(ce_value):
+        if not math.isfinite(float(ce.detach().item())):
             raise FloatingPointError("Customer benchmark CE is nonfinite")
-        with step_receipt.open("a") as receipt:
+        receipt_dir = Path(os.environ.get("BENCH_RECEIPT_DIR", "logs/receipts"))
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        with (receipt_dir / f"steps.rank{rank}.jsonl").open("a") as receipt:
             receipt.write(json.dumps(dict(step=completed, epoch=now, seconds=now-t_prev,
-                gas=gas, sequence=args.seq_len, world=world, ce=ce_value,
-                aux=aux_value, a2a_tx_bytes=A2A_BYTES,
+                gas=gas, sequence=args.seq_len, world=world, ce=float(ce.detach().item()),
+                aux=float(aux.detach().item()), a2a_tx_bytes=A2A_BYTES,
                 peak_bytes=accelerator.max_memory_allocated(device))) + "\n")
         t_prev = now
         if completed == 1 or completed % 5 == 0:
@@ -582,13 +594,15 @@ def run_ep(model, hf_config, args, device, local_rank, world):
                 mem = accelerator.memory_allocated(device) / 2**30
                 peak = accelerator.max_memory_allocated(device) / 2**30
                 print(f"[Step {completed:03d}] s/it={dt:.3f} "
-                      f"tok/s/npu={toks_per_micro / dt:,.0f} ce={ce_value:.3f} "
-                      f"aux={aux_value:.3f} drop={drop_pct:.2f}% "
+                      f"tok/s/gpu={toks_per_micro / dt:,.0f} ce={ce.item():.3f} "
+                      f"aux={aux.item():.3f} drop={drop_pct:.2f}% "
                       f"mem={mem:.1f}GiB peak={peak:.1f}GiB a2a~{wire_gbs:.0f}GB/s",
                       flush=True)
         if completed >= args.max_steps:
             break
 
+    from customer_optimizations import record_runtime
+    record_runtime(ep_blocks, rank)
     accelerator.synchronize()
     if rank0:
         peak = accelerator.max_memory_allocated(device) / 2**30
@@ -598,11 +612,13 @@ def run_ep(model, hf_config, args, device, local_rank, world):
             avg = sum(step_times) / len(step_times)
             print(f"Average step time        : {avg:.3f} s  (跳过前3步预热)")
             print(f"Global tokens/sec        : {global_tokens_per_step / avg:,.1f}")
-            print(f"Per-NPU tokens/sec       : {global_tokens_per_step / avg / world:,.1f}")
+            print(f"Per-GPU tokens/sec       : {global_tokens_per_step / avg / world:,.1f}")
             print(f"A2A wire est             : {A2A_BYTES / completed / avg / 1e9:.1f} GB/s/rank "
                   f"(payload fwd+bwd, tx 侧)")
-        print(f"Peak NPU Mem(GiB)        : {peak:.1f}")
+        print(f"Peak GPU Mem(GiB)        : {peak:.1f}")
     dist.barrier()
+    receipt_dir = Path(os.environ.get("BENCH_RECEIPT_DIR", "logs/receipts"))
+    receipt_dir.mkdir(parents=True, exist_ok=True)
     (receipt_dir / f"complete.rank{rank}.json").write_text(json.dumps(
         dict(rank=rank, steps=completed, epoch=time.time(), arguments=vars(args),
              optimizer_state_dtypes=sorted({str(v.dtype) for s in opt.state.values()

@@ -1,11 +1,11 @@
 {
-  "stage": "baseline",
+  "stage": "optimized",
   "new_npu_training_performed": false,
   "sources": {
     "source/single-node/train_bench.py": {
-      "archived_revision": "baseline-ep8",
-      "archived_sha256": "d42f8900ee6710fd3834d91693b49701ee4d38ea099be4ba16e7fbc4a2863852",
-      "delivery_sha256": "415623feb21a76d1917396bab60ad36eb07807bffd88a7dd14d596d51e087d65",
+      "archived_revision": "v1-r11",
+      "archived_sha256": "7dc3a9eb294e9575e4f5a9428fe4700890d6bcbf6a2afd21a0cd05b469d8b1b4",
+      "delivery_sha256": "cc8b1aacbcd282a254e4f6974e95a7eda748ec2df233e75158a9646d06d8af5e",
       "ep_core_ast_sha256": {
         "MockTextDataset": "9f7f46a9524f2fabe2ebc2f36448b60ea0c1558f5a5bdda524268b2f3026469c",
         "AllToAll": "bb91f093454f6abf01602a41e0fac5e310e44e3b8ad23f826f2d59d59f47e317",
@@ -14,9 +14,9 @@
         "_comm_stream": "4598b3910cb526e72179f6ad1a15e05266aca7f5b45f99ae501a7da163e4ea3b",
         "_OrderLink": "431d7515155eda6c393c1a7904a95da5646d9b81af79d729dd775529770be7d0",
         "ChunkedA2A": "875419e62ab0567341b4238782cdbd664588d61ded85b9d0bc3b1af657888263",
-        "EPMoeBlock": "ac285440752e8888b7aef0341cc9a242a6c86b3dbf8a411ae003f5c3da997f79",
+        "EPMoeBlock": "bbee2044762065f208cb8483846b61d533bd14c22e078b7de553db535ea339c9",
         "load_balance_aux_loss": "85486d05a9dccf044286d6619baba5ae43058987ffcf3cf3341fb9ac716366e5",
-        "run_ep": "93ce287f9cb795bc9a850f4599bb1ef2dfc2c94a7c74e28dffb072297020f68b"
+        "run_ep": "902b35b8e387686ced0d7d9cfcb3859fb14e0ff91e6b8d46ddf912497cdc5447"
       },
       "cleanup": [
         "mock VL dataset and collator",
@@ -27,9 +27,9 @@
       ]
     },
     "source/two-node/train_bench.py": {
-      "archived_revision": "baseline-ep16",
-      "archived_sha256": "aa35094559658432d5384918a498e268ec1bfc231bf5b11f09c49eebebf9bd8f",
-      "delivery_sha256": "2b33630d3889e823d962bca516a0711c09c6ae1f95b3e95bc50c4cda5e4c1225",
+      "archived_revision": "v1-r15",
+      "archived_sha256": "f32f045bc04646d87231a2c8b4aff5d93c7469c5d75cf0ea540c98d7f781e2f2",
+      "delivery_sha256": "6e314c23cc70c904325c15c42c1bec021cdd58f6838599c51aa2d19dc7cc5ff3",
       "ep_core_ast_sha256": {
         "MockTextDataset": "9f7f46a9524f2fabe2ebc2f36448b60ea0c1558f5a5bdda524268b2f3026469c",
         "AllToAll": "bb91f093454f6abf01602a41e0fac5e310e44e3b8ad23f826f2d59d59f47e317",
@@ -38,9 +38,9 @@
         "_comm_stream": "4598b3910cb526e72179f6ad1a15e05266aca7f5b45f99ae501a7da163e4ea3b",
         "_OrderLink": "431d7515155eda6c393c1a7904a95da5646d9b81af79d729dd775529770be7d0",
         "ChunkedA2A": "875419e62ab0567341b4238782cdbd664588d61ded85b9d0bc3b1af657888263",
-        "EPMoeBlock": "ac285440752e8888b7aef0341cc9a242a6c86b3dbf8a411ae003f5c3da997f79",
+        "EPMoeBlock": "bbee2044762065f208cb8483846b61d533bd14c22e078b7de553db535ea339c9",
         "load_balance_aux_loss": "85486d05a9dccf044286d6619baba5ae43058987ffcf3cf3341fb9ac716366e5",
-        "run_ep": "b56a7b138dc5c1db63470f1fb27173a471e0d4ccec96c88651f4e1f689a3f796"
+        "run_ep": "8774582178c4c7b9967a6797ecd0ee68736eccbd858f73c2ac1384ebb92e0800"
       },
       "cleanup": [
         "mock VL dataset and collator",
@@ -49,6 +49,40 @@
         "tiny model and Liger paths",
         "unselected model/backend CLI options"
       ]
+    },
+    "source/common/customer_optimizations.py": {
+      "archived_revisions": [
+        "v1-r11",
+        "v1-r15"
+      ],
+      "sha256": "d36da90146bbefd2fa747c74e343efea6fe61eb944fa4fd3da41f9c163b68d46",
+      "byte_identical": true
+    },
+    "source/common/qwen_ep_v1_fast.py": {
+      "archived_revisions": [
+        "v1-r11",
+        "v1-r15"
+      ],
+      "sha256": "1264d769bcfc6a3ebeba8f5020e8ae6c68fc3ea27444fde4badcc933449087ef",
+      "byte_identical": true
+    },
+    "source/common/qwen_ep_mfu30_padding.py": {
+      "archived_revisions": [
+        "v1-r11",
+        "v1-r15"
+      ],
+      "sha256": "871e92f137383dc7af28d6aad08a8df3244ac8fdc6b22650b6b3666ea2cde396",
+      "byte_identical": true
+    },
+    "source/v1-r11/qwen_ep_mfu30_kernels.py": {
+      "archived_revision": "v1-r11",
+      "sha256": "24d35804aa1152b8442540c1ffd6d22767969f93e08ded52f0dbae61abbc1312",
+      "byte_identical": true
+    },
+    "source/v1-r15/qwen_ep_mfu30_kernels.py": {
+      "archived_revision": "v1-r15",
+      "sha256": "ab0333fca0ea26ca652614ad535518ef5ba3dbed93838cb8748afb01a3bb5979",
+      "byte_identical": true
     }
   }
 }

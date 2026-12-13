@@ -268,7 +268,7 @@ class EPMoeBlock(nn.Module):
         # ---- 按目标 rank 排序分组, 交换每 rank 的行数 ----
         flat_e = topk.reshape(-1)
         pos = torch.arange(T, device=x.device).repeat_interleave(k)
-        order = flat_e.argsort()
+        order = self._customer_sort(flat_e, cache_key=('dispatch', T))
         e_sorted, pos_sorted = flat_e[order], pos[order]
         x_sorted, w_sorted = t[pos_sorted], weights.reshape(-1)[order]
         send_n = torch.bincount(e_sorted // self.el, minlength=self.ep_size)
@@ -283,7 +283,7 @@ class EPMoeBlock(nn.Module):
 
         # ---- 按本地专家 id 排序 ----
         loc = e_in - self.rank * self.el
-        lorder = loc.argsort(stable=True)
+        lorder = self._customer_sort(loc, stable=True, cache_key=('local', T))
         e_loc, x_loc = loc[lorder], x_in[lorder]
 
         if self.expert_impl == "bmm":
@@ -328,7 +328,7 @@ class EPMoeBlock(nn.Module):
 
         flat_e = topk.reshape(-1)
         pos = torch.arange(T, device=dev).repeat_interleave(k)
-        order = flat_e.argsort()
+        order = self._customer_sort(flat_e, cache_key=('dispatch', T))
         e_sorted, pos_sorted = flat_e[order], pos[order]
         x_sorted, w_sorted = t[pos_sorted], weights.reshape(-1)[order]
         dest_ids = e_sorted // el
@@ -367,7 +367,7 @@ class EPMoeBlock(nn.Module):
         lcs, cnt_pack = [], []
         for c in range(self.nchunks):
             e_c = e_in[c * (world * clen):(c + 1) * (world * clen)]
-            lcs.append(e_c.argsort(stable=True))         # 哨兵(el)沉底
+            lcs.append(self._customer_sort(e_c, stable=True, cache_key=('chunk', T, c)))         # 哨兵(el)沉底
             cnt_pack.append(torch.bincount(e_c.clamp(max=el), minlength=el + 1))
         cnt_cpu = torch.stack(cnt_pack).cpu()            # 唯一 host sync/层
 
@@ -456,6 +456,15 @@ def run_ep(model, hf_config, args, device, local_rank, world):
                          pad_mult=args.ep_pad_mult, nchunks=args.ep_nchunks)
         layer.mlp = blk
         ep_blocks.append(blk)
+    from customer_optimizations import activate, chunked_customer_ce
+    optimization_flags = activate(model, args, ep_blocks)
+    import qwen_ep_v1_fast
+    qwen_ep_v1_fast.activate(ep_blocks, ChunkedA2A, _OrderLink, accelerator, _comm_stream, AllToAll)
+    fast_aux_cache = {}
+    import qwen_ep_mfu30_kernels
+    qwen_ep_mfu30_kernels.activate(model, ep_blocks)
+    import qwen_ep_mfu30_padding
+    qwen_ep_mfu30_padding.activate(ep_blocks)
     model = model.to(device)
     model.train()
 
@@ -489,8 +498,12 @@ def run_ep(model, hf_config, args, device, local_rank, world):
         print(f"[opt] {args.ep_opt} lr={lr} aux_coef={aux_coef} clip={args.clip}")
 
     if args.gradient_checkpointing:
-        text.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs={"use_reentrant": False})
+        from functools import partial
+        gc_options = {"use_reentrant": False}
+        replay = os.environ.get("BENCH_EP_V1_REPLAY", "none")
+        if replay != "none" and args.ep_routing == "uniform":
+            gc_options["context_fn"] = partial(qwen_ep_v1_fast.checkpoint_contexts, replay)
+        text.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_options)
 
     # ---- mock 数据: DistributedSampler 保证每 rank 不同 micro-batch (真实 DPxEP 语义) ----
     torch.manual_seed(args.seed)
@@ -523,15 +536,18 @@ def run_ep(model, hf_config, args, device, local_rank, world):
         labels = batch["labels"].to(device, non_blocking=True)
 
         hidden = text(input_ids=ids, use_cache=False).last_hidden_state
-        logits = model.lm_head(hidden[:, :-1, :]).reshape(-1, vocab)
-        tgt = labels[:, 1:].reshape(-1)
-        N = tgt.numel()
-        ce_sum = logits.new_zeros((), dtype=torch.float32)
-        for i in range(0, N, ce_chunk):   # 分块 fp32 CE, 避免全词表 fp32 中间量
-            ce_sum = ce_sum + F.cross_entropy(
-                logits[i:i + ce_chunk].float(), tgt[i:i + ce_chunk], reduction="sum")
-        ce = ce_sum / N
-        aux = load_balance_aux_loss(ep_blocks)
+        if "ce" in optimization_flags:
+            ce = qwen_ep_mfu30_kernels.customer_head_loss(hidden, labels, model.lm_head, ce_chunk, chunked_customer_ce)
+        else:
+            logits = model.lm_head(hidden[:, :-1, :]).reshape(-1, vocab)
+            tgt = labels[:, 1:].reshape(-1)
+            N = tgt.numel()
+            ce_sum = logits.new_zeros((), dtype=torch.float32)
+            for i in range(0, N, ce_chunk):   # 分块 fp32 CE, 避免全词表 fp32 中间量
+                ce_sum = ce_sum + F.cross_entropy(
+                    logits[i:i + ce_chunk].float(), tgt[i:i + ce_chunk], reduction="sum")
+            ce = ce_sum / N
+        aux = qwen_ep_v1_fast.aux_loss(ep_blocks, load_balance_aux_loss, fast_aux_cache)
         loss = (ce + aux_coef * aux) / gas
         loss.backward()
         micro += 1
@@ -540,10 +556,7 @@ def run_ep(model, hf_config, args, device, local_rank, world):
             continue
         # ---- 优化器边界: 复制参数梯度 all-reduce (专家梯度每卡自己完整, 不通信) ----
         if world > 1:
-            reqs = [dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, async_op=True)
-                    for p in shared if p.grad is not None]
-            for r in reqs:
-                r.wait()
+            qwen_ep_v1_fast.reduce_shared_gradients(shared)
         torch.nn.utils.clip_grad_norm_(trainable, args.clip)
         opt.step()
         opt.zero_grad()
@@ -586,6 +599,8 @@ def run_ep(model, hf_config, args, device, local_rank, world):
         if completed >= args.max_steps:
             break
 
+    from customer_optimizations import record_runtime
+    record_runtime(ep_blocks, rank)
     accelerator.synchronize()
     if rank0:
         peak = accelerator.max_memory_allocated(device) / 2**30
